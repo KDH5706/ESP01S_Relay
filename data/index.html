@@ -221,6 +221,23 @@
     <!-- 시스템 설정 -->
     <section id="system" hidden>
 
+      <article>
+        <h2>화면 테마</h2>
+        <label>
+          테마 모드
+          <select id="themeMode" aria-describedby="themeHint">
+            <option value="light">주간</option>
+            <option value="dark">야간</option>
+            <option value="auto">자동</option>
+          </select>
+        </label>
+        <small id="themeHint" hidden>
+          시민박명 시작에 주간, 종료에 야간으로 전환합니다. 자동 모드는 위치 좌표를
+          <a href="https://sunrise-sunset.org/">Sunrise-Sunset.org</a>에 보내 박명 시각을 조회합니다.
+          위치를 사용할 수 없으면 서울을 기준으로 하며, 조회에 실패하면 05:30과 20:00에 전환합니다.
+        </small>
+      </article>
+
       <!-- 시스템 정보 -->
       <article>
         <h2>시스템 정보</h2>

@@ -1,6 +1,6 @@
 /* 기본 색상 및 테마 변수 */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
 
   --bg: #f2f5f9;
   --card: #fff;
@@ -10,6 +10,19 @@
   --accent: #175bd1;
   --good: #16804b;
   --bad: #b42335;
+}
+
+:root.dark {
+  color-scheme: dark;
+
+  --bg: #101722;
+  --card: #192433;
+  --text: #e7eef8;
+  --muted: #a7b5c8;
+  --line: #344356;
+  --accent: #2563cc;
+  --good: #62d49a;
+  --bad: #b83347;
 }
 
 
@@ -70,6 +83,10 @@ small,
 .muted,
 footer {
   color: var(--muted);
+}
+
+#themeHint a {
+  color: inherit;
 }
 
 
@@ -335,20 +352,5 @@ select:focus-visible {
 
   article {
     padding: 14px;
-  }
-}
-
-
-/* 시스템 다크 모드 대응 */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101722;
-    --card: #192433;
-    --text: #e7eef8;
-    --muted: #a7b5c8;
-    --line: #344356;
-    --accent: #2869d8;
-    --good: #62d49a;
-    --bad: #c53c50;
   }
 }

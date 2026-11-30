@@ -11,6 +11,132 @@ let online = false,
   sample = null;
 
 
+// 브라우저별 화면 테마 설정
+function initializeTheme() {
+  const mode = $('themeMode');
+  const storageKey = 'esp01s-theme-mode';
+  const modes = new Set(['light', 'dark', 'auto']);
+  const defaultLocation = { latitude: 37.5665, longitude: 126.9780 };
+  let sunTimes = null;
+  let loading = false;
+  let timer;
+
+  function localDateKey(date) {
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${date.getFullYear()}-${month}-${day}`;
+  }
+
+  function getLocation() {
+    return new Promise(resolve => {
+      if (!window.isSecureContext || !navigator.geolocation) {
+        resolve(defaultLocation);
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        ({ coords }) => resolve(coords),
+        () => resolve(defaultLocation),
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 43200000 }
+      );
+    });
+  }
+
+  async function loadSunTimes(dateKey) {
+    loading = true;
+    let timeout;
+
+    try {
+      const { latitude, longitude } = await getLocation();
+      if (mode.value !== 'auto') return;
+
+      const params = new URLSearchParams({
+        lat: String(latitude),
+        lng: String(longitude),
+        date: dateKey,
+        formatted: '0'
+      });
+      const controller = new AbortController();
+      timeout = setTimeout(() => controller.abort(), 8000);
+      const response = await fetch(`https://api.sunrise-sunset.org/json?${params}`, {
+        cache: 'no-store',
+        signal: controller.signal
+      });
+
+      if (!response.ok) throw Error('HTTP ' + response.status);
+
+      const data = await response.json();
+      const begin = Date.parse(data.results?.civil_twilight_begin);
+      const end = Date.parse(data.results?.civil_twilight_end);
+
+      if (data.status !== 'OK' || !Number.isFinite(begin) || !Number.isFinite(end) || begin >= end) {
+        throw Error('잘못된 시민박명 응답');
+      }
+
+      sunTimes = { dateKey, begin, end };
+    } catch (error) {
+      console.warn('시민박명 조회 실패. 기본 전환 시간을 사용합니다.', error);
+      sunTimes = { dateKey };
+    } finally {
+      clearTimeout(timeout);
+      loading = false;
+      updateTheme();
+    }
+  }
+
+  function updateTheme() {
+    let dark = mode.value === 'dark';
+
+    if (mode.value === 'auto') {
+      const now = new Date();
+      const dateKey = localDateKey(now);
+      const today = sunTimes?.dateKey === dateKey ? sunTimes : null;
+
+      if (today?.begin !== undefined) {
+        dark = now < today.begin || now >= today.end;
+      } else {
+        const minutes = now.getHours() * 60 + now.getMinutes();
+        dark = minutes < 5 * 60 + 30 || minutes >= 20 * 60;
+      }
+
+      if (!today && !loading) void loadSunTimes(dateKey);
+    }
+
+    document.documentElement.classList.toggle('dark', dark);
+  }
+
+  function applyMode() {
+    clearInterval(timer);
+    $('themeHint').hidden = mode.value !== 'auto';
+    updateTheme();
+
+    if (mode.value === 'auto') timer = setInterval(updateTheme, 1000);
+  }
+
+  try {
+    const savedMode = localStorage.getItem(storageKey);
+    if (modes.has(savedMode)) mode.value = savedMode;
+  } catch (error) {
+    console.warn('저장된 테마를 불러올 수 없습니다.', error);
+  }
+
+  mode.addEventListener('change', () => {
+    applyMode();
+
+    try {
+      localStorage.setItem(storageKey, mode.value);
+    } catch (error) {
+      console.warn('테마를 저장할 수 없습니다.', error);
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) updateTheme();
+  });
+  applyMode();
+}
+
+
 // API 요청
 async function api(path, method = 'GET', body) {
   const controller = new AbortController(),
@@ -852,6 +978,7 @@ for (const [id, path, msg] of [
 
 
 // 초기화
+initializeTheme();
 syncFields();
 captureAll();
 controls();
