@@ -21,17 +21,14 @@ void setup() {
     }
 
     wifiApply();
-    webInit();
     relayBoot();
-
-    //Serial.println("Ready");
+    webInit();
 }
 
 void loop() {
     relayUpdate();
     wifiUpdate();
     webUpdate();
-    relayUpdate();
 
     yield();
 }

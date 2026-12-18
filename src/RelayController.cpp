@@ -1,6 +1,9 @@
 #include "RelayController.h"
 
 static constexpr uint8_t RELAY_PIN = 3;
+static uint32_t revision = 0;
+
+uint32_t relayRevision() { return revision; }
 
 static bool state = false, running = false, dirty = false;
 static uint32_t started = 0, active = 0, changed = 0;
@@ -11,6 +14,7 @@ static bool inch() {
 
 static void output(bool on) {
     if (state != on) {
+        ++revision;
         state = on;
         dirty = true;
         changed = millis();
@@ -44,6 +48,7 @@ void relaySet(bool on) {
         }
 
         started = millis();
+        ++revision;  // Retrigger also resets the browser countdown.
         active = cfg["relay"]["inching"]["durationMs"].as<uint32_t>();
         running = true;
     }
@@ -110,7 +115,7 @@ void relayStatus(JsonObject o) {
     o["gpio"] = RELAY_PIN;
     o["level"] = state ? "LOW" : "HIGH";
 
-    auto i = o.createNestedObject("inching");
+    auto i = o["inching"].to<JsonObject>();
 
     i["enabled"] = inch();
     i["durationMs"] = cfg["relay"]["inching"]["durationMs"];

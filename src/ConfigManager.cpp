@@ -1,6 +1,6 @@
 #include "Config.h"
 
-DynamicJsonDocument cfg(JSON_CAP);
+JsonDocument cfg;
 
 bool fsOK = false, safeMode = false;
 
@@ -138,7 +138,7 @@ bool mergePatch(
         const char* k = p.key().c_str();
 
         if (
-            !dst.containsKey(k) ||
+            dst[k].isUnbound() ||
             (publicPatch && !strcmp(k, "adminPassword"))
         ) {
             return false;
@@ -227,7 +227,7 @@ bool saveConfig(JsonDocument& d) {
     f.flush();
     f.close();
 
-    DynamicJsonDocument check(JSON_CAP);
+    JsonDocument check;
 
     if (
         n != measureJson(d) ||
@@ -291,7 +291,7 @@ void loadConfig() {
 }
 
 bool resetConfig() {
-    DynamicJsonDocument d(JSON_CAP);
+    JsonDocument d;
 
     defaults(d);
 

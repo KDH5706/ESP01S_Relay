@@ -4,9 +4,7 @@
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
 
-constexpr size_t JSON_CAP=6144;
-
-extern DynamicJsonDocument cfg;
+extern JsonDocument cfg;
 extern bool fsOK, safeMode;
 
 void defaults(JsonDocument& d);

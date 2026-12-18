@@ -1,36 +1,59 @@
-# ESP-01S Relay — PlatformIO backend development build
+# ESP-01S Relay 1.2.0-dev
 
-SRS v1.1의 UI API, 릴레이 및 Wi-Fi 상태 조회, HTTP 관리자 비밀번호 변경을 구현한 개발용 소스입니다. 실제 빌드 및 실물 검증 전에는 부하를 연결하지 마십시오.
+ESP8266의 GPIO3 릴레이를 REST로 제어하고 SSE로 대시보드를 동기화합니다. ESPAsyncWebServer 3.12.1, ESPAsyncTCP 2.0.0, ArduinoJson 7.4.3을 사용합니다.
 
-## 시작
-1. VS Code + PlatformIO에서 이 폴더를 엽니다. 실물 Flash가 1MB인지 확인합니다.
-2. 부하를 분리한 상태에서 `pio run`, `pio run -t upload`, `pio run -t uploadfs`를 실행합니다. uploadfs는 기존 설정을 덮어씁니다.
+## 빌드 및 설치
 
-$pio = "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" & $pio run -e esp01_1m -t upload --upload-port COM7
+1. 1MB Flash와 GPIO3 개조 여부를 확인합니다. 부하를 분리하고 실물 검증 전까지 연결하지 마십시오.
+2. 프로젝트 루트에서 아래 명령을 실행합니다. 앞의 세 명령은 장치에 쓰지 않습니다.
 
-& $pio run -e esp01_1m -t uploadfs --upload-port COM7
+```powershell
+pio run -e esp01_1m
+pio run -e esp01_1m -t buildfs
+node tests/events.cjs
+```
 
-& $pio device monitor --port COM7 --baud 115200
+3. 펌웨어와 웹 파일을 함께 갱신해야 합니다. **uploadfs는 기존 설정과 비밀번호를 덮어씁니다.** 먼저 웹 UI에서 설정을 백업하고 백업에 제외되는 비밀번호는 별도로 준비합니다. 아래 COM7은 예시입니다.
 
-3. 정상 부팅 모드로 재시작 후 `pio device monitor` (115200)에서 AP 비밀번호와 HTTP admin 비밀번호를 확인합니다. 초기 AP 이름은 ESP01S-칩ID, 주소는 192.168.4.1이며 테스트용 기본 AP 비밀번호는 `esp01s-test`입니다.
-4. AP에 접속하고 http://192.168.4.1/ 을 엽니다. HTTP Basic 인증 사용자 admin 및 시리얼에 출력된 별도 비밀번호를 입력합니다.
+```powershell
+pio run -e esp01_1m -t upload --upload-port COM7
+pio run -e esp01_1m -t uploadfs --upload-port COM7
+pio device monitor --port COM7 --baud 115200
+```
+
+4. 초기 AP는 ESP01S-칩ID, 비밀번호는 `esp01s-test`입니다. http://192.168.4.1/ 에서 기본 계정 `admin` / `admin`으로 접속한 뒤 AP와 관리자 비밀번호를 변경합니다.
 5. 네트워크 설정에서 공유기 정보를 입력합니다. 비밀번호 공란은 기존 값 유지입니다. AP 설정 변경은 응답 후 약 750ms 뒤 적용합니다.
 6. 시스템 탭의 HTTP 관리자 비밀번호 변경에서 현재 비밀번호와 새 비밀번호를 입력합니다. 새 비밀번호는 공백 없는 ASCII 4~32자이며, 저장 후 `admin`과 새 비밀번호로 다시 로그인합니다.
+
+## REST 및 SSE
+
+기존 REST 경로와 메서드를 유지합니다. 조회는 GET /api/status, /api/relay, /api/config, /api/wifi/status, /api/wifi/scan, /api/system/info를 사용합니다. 변경은 POST /api/relay, /api/system/reboot, /api/system/reset 또는 PUT /api/config, /api/system/admin-password를 사용합니다.
+
+- GET /api/events는 동일 출처의 Basic 인증을 거친 EventSource 연결입니다. 최대 2개 스트림과 연결당 최대 4개 대기 메시지를 설정했습니다.
+- 최초 연결과 재접속 시 snapshot을 보내며, relay, wifi, configChanged, scanComplete 이벤트도 GET /api/status와 같은 전체 상태를 담습니다. 인칭 재시작과 자동 OFF는 relay로 전달합니다. 동시 변경은 한 메시지로 합쳐질 수 있으며 이력은 보존하지 않습니다.
+- 상태 변화가 없으면 15초마다 heartbeat로 전체 상태를 보정합니다. 브라우저는 가동 시간과 인칭 남은 시간을 자체 계산하며 실제 OFF는 장치 상태로 확인합니다.
+- 오류 또는 35초 무응답 시 스트림을 닫고 5초마다 REST로 상태를 조회합니다. 15초마다 SSE 연결을 다시 시도합니다. EventSource 미지원 환경은 REST로 동작합니다.
+- REST 요청은 최대 4개까지 FIFO로 보류하며 마지막 한 자리는 릴레이 POST용입니다. 메인 루프에서 한 번에 한 요청을 처리하고 결과를 응답합니다. 큐 포화 시 503을 반환하며 명령은 자동 재전송하지 않습니다.
+- 시스템 정보의 streams, freeHeap, maxFreeBlock, heapFragmentation으로 실제 연결별 메모리 사용을 점검합니다.
 
 ## 정책 및 제한
 - 릴레이는 GPIO3(UART0 RX)의 Active Low 출력으로 제어합니다. 정상 동작에서는 UART TX로 로그만 출력합니다. UART 업로드 중에는 GPIO3에서 릴레이 입력을 분리하고, 정상 부팅 전에 FTDI TX도 GPIO3에서 분리합니다. 부트로더 구간의 릴레이 동작은 실물에서 확인해야 합니다.
 - 인칭 활성/비활성 전환 시 OFF, 실행 중 시간 변경은 다음 ON부터 적용합니다. RESTORE 상태는 2초 지연 저장하므로 갑작스러운 전원 차단 시 오차가 있습니다.
-- Wi-Fi 검색은 비동기이며 첫 요청은 빈 배열을 반환할 수 있습니다. 잠시 뒤 기존 검색 버튼을 다시 누르면 캐시된 결과를 반환합니다(30초 캐시, 최대 24개).
+- Wi-Fi 검색은 비동기입니다. 완료 이벤트 또는 2초 간격 조회로 결과를 자동 표시합니다. 캐시는 30초이며 최대 24개입니다.
 - AP는 STA 연결 상태와 관계없이 활성화합니다. AP 시작에 실패하면 1초 간격으로 재시도하며, 이전 설정이나 백업의 AP 활성화 값은 무시합니다.
 - 관리자 인증은 내부 설정에 비밀번호를 저장하는 HTTP Basic 방식입니다. 웹에서 변경하려면 현재 비밀번호를 입력해야 합니다. HTTP는 암호화되지 않으며 시리얼에도 비밀번호가 출력됩니다. 신뢰 가능한 내부망에서만 사용하십시오.
-- JSON 본문 16KB 상한, 파싱 용량 6KB(문서별), 일부 API는 더 작습니다. ESP8266WebServer가 본문을 먼저 수신하므로 네트워크 수준의 메모리 제한은 아닙니다. Origin 및 Fetch Metadata, JSON Content-Type 검사를 적용했지만 보안 시험은 미수행입니다.
+- JSON 본문 및 UI 복원 파일은 4,096바이트 이하로 제한합니다. 기존 16KB에서 줄였습니다. Content-Length와 application/json이 필요하며 청크 전송은 지원하지 않습니다. 이 제한은 전체 힙 사용량을 보장하지 않습니다.
 - LittleFS 자동 포맷 금지. 파일 누락 또는 마운트 실패 시 안전 모드(ON 거부) 및 최소 복구 페이지. 복구는 UART 업로드를 사용합니다. 설정 초기화는 웹 파일을 유지합니다.
 - 설정 스키마 v1만 지원하며 이전 autoOff 설정 마이그레이션은 미구현입니다. 확장 toggle/connect/disconnect API는 미구현입니다.
-- 기존 UI의 OFF 버튼 busy 제한 및 오래된 polling 응답 문제는 그대로 남습니다. ESP8266WebServer와 Flash 작업은 동기식이므로 인칭 타이머의 엄격한 실시간 보장은 불가능합니다. 100ms 정확도, 저전압, 접점 정격, 전원 차단 복구를 실측해야 합니다.
-- 플랫폼 및 ArduinoJson 버전은 개발 기준으로 선택했으며 실제 빌드로 확인되지 않았습니다. 본 환경에는 PlatformIO/xtensa 컴파일러가 없어 컴파일, 업로드, 브라우저 통합 시험을 수행하지 못했습니다.
+- OFF는 다른 작업 중에도 요청할 수 있습니다. 같은 탭에서 이미 전송한 ON의 응답 또는 타임아웃까지 기다립니다. Flash 작업과 네트워크 지연이 있어 100ms 동작 정확도는 실측해야 합니다.
 
 ## 시험 체크리스트
-- [ ] pio run / buildfs 성공 및 Flash/RAM 여유 확인
+
+- [x] 펌웨어와 LittleFS 빌드, Node 모의 SSE/REST 전환 및 명령 순서 시험
+- [ ] 두 탭에서 릴레이 상태 동기화, 세 번째 탭의 REST 전환과 스트림 복귀
+- [ ] 비밀번호 변경 시 스트림 종료와 재인증, AP 단절 및 재접속 후 최신 상태 확인
+- [ ] 실행 중 힙 여유 및 인칭 펄스 폭 측정
+
 - [ ] T-01~T-06: 부팅 OFF, STA 장애/AP, 재접속, 저장/복구, 파일 장애
 - [ ] T-07~T-10: 인증/잘못된 JSON, 설정 파일 차단, 초기화, 장시간 반복
 - [ ] T-11~T-12: 100ms/1초/1시간, restart/ignore, OFF, Wi-Fi 단절, 재부팅, millis wrap

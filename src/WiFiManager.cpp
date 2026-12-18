@@ -6,6 +6,9 @@ static uint32_t applyAt = 0, lastTry = 0, lastApTry = 0;
 static String scanCache = "[]";
 static uint32_t scanAt = 0;
 static bool cached = false;
+static uint32_t scanRevision = 0;
+
+uint32_t wifiScanRevision() { return scanRevision; }
 
 static IPAddress addr(JsonVariantConst v) {
     IPAddress a;
@@ -121,12 +124,12 @@ void wifiUpdate() {
         int n = WiFi.scanComplete();
 
         if (n >= 0) {
-            DynamicJsonDocument d(4096);
+            JsonDocument d;
 
             auto a = d.to<JsonArray>();
 
             for (int j = 0; j < n && j < 24; j++) {
-                auto o = a.createNestedObject();
+                auto o = a.add<JsonObject>();
 
                 o["ssid"] = WiFi.SSID(j);
                 o["rssi"] = WiFi.RSSI(j);
@@ -141,6 +144,7 @@ void wifiUpdate() {
             scanning = false;
             cached = true;
             scanAt = millis();
+            ++scanRevision;
         } else if (n == -2) {
             scanning = false;
 
@@ -170,7 +174,7 @@ void wifiStatus(JsonObject o) {
 void wifiScan(JsonObject o) {
     // Return cached scan results
     if (cached && millis() - scanAt < 30000) {
-        DynamicJsonDocument d(4096);
+        JsonDocument d;
 
         deserializeJson(d, scanCache);
 
@@ -188,6 +192,6 @@ void wifiScan(JsonObject o) {
         scanning = true;
     }
 
-    o.createNestedArray("networks");
+    o["networks"].to<JsonArray>();
     o["scanning"] = true;
 }

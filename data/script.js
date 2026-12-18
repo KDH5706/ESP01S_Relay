@@ -5,6 +5,8 @@ const $ = id => document.getElementById(id),
 
 let online = false,
   busy = false,
+  stopping = false,
+  starting = false,
   config = null,
   polling = false,
   toastTimer,
@@ -197,7 +199,6 @@ function notify(message) {
 function controls() {
   for (const id of [
     'on',
-    'off',
     'saveName',
     'backup',
     'restore',
@@ -205,8 +206,9 @@ function controls() {
     'reset',
     'scan'
   ]) {
-    $(id).disabled = !online || busy;
+    $(id).disabled = !online || busy || stopping;
   }
+  $('off').disabled = !online || stopping;
 
   document.querySelectorAll('form button[type=submit]')
     .forEach(b => {
@@ -266,7 +268,7 @@ function render(s) {
 
   online = true;
 
-  text('connection', '연결됨');
+  text('connection', live ? '연결됨 · SSE' : '연결됨 · REST');
 
   $('connection').classList.add('online');
 
@@ -334,24 +336,80 @@ function render(s) {
 }
 
 
-// 주기적인 상태 조회
-async function poll() {
-  if (polling || busy) {
-    return;
+// SSE 상태가 도착하면 이전 REST 조회 결과는 폐기한다.
+let stream = null, live = false, generation = 0, retryTimer, watchdog;
+let uptimeBase = null, previousConfig, previousScan, scanTimer, scanDeadline = 0;
+
+function acceptStatus(status) {
+  render(status);
+  uptimeBase = performance.now() - status.system.uptime * 1000;
+  if (previousConfig !== undefined && previousConfig !== status.configRevision &&
+      !busy && activeTab !== 'home') {
+    notify('장치 설정이 변경됐습니다. 탭을 다시 열어 최신 설정을 확인하세요.');
   }
+  if (scanDeadline && previousScan !== status.scanRevision) scheduleScan(0);
+  previousConfig = status.configRevision;
+  previousScan = status.scanRevision;
+}
 
+async function poll() {
+  if (polling || busy || stopping || live) return;
   polling = true;
-
+  const ticket = generation;
   try {
-    render(await api('/status'));
-  } catch (e) {
-    disconnected();
+    const status = await api('/status');
+    if (generation === ticket) acceptStatus(status);
+  } catch {
+    if (generation === ticket) disconnected();
   } finally {
     polling = false;
   }
 }
 
-setInterval(poll, 1000);
+function fallback() {
+  clearTimeout(watchdog);
+  stream?.close();
+  stream = null;
+  live = false;
+  ++generation;
+  void poll();
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connectEvents, 15000);
+}
+
+function connectEvents() {
+  if (!window.EventSource || stream) return;
+  const source = stream = new EventSource('/api/events');
+  watchdog = setTimeout(fallback, 35000);
+  source.onerror = () => {
+    if (source === stream) fallback();
+  };
+  function receive(event) {
+    if (source !== stream) return;
+    try {
+      ++generation;
+      live = true;
+      acceptStatus(JSON.parse(event.data));
+      clearTimeout(watchdog);
+      watchdog = setTimeout(fallback, 35000);
+    } catch {
+      fallback();
+    }
+  }
+  for (const type of ['snapshot', 'relay', 'wifi', 'configChanged', 'scanComplete', 'heartbeat']) {
+    source.addEventListener(type, receive);
+  }
+}
+
+setInterval(() => {
+  if (!live) void poll();
+}, 5000);
+
+setInterval(() => {
+  if (online && uptimeBase !== null) {
+    text('uptime', Math.floor((performance.now() - uptimeBase) / 1000) + '초');
+  }
+}, 1000);
 
 
 // 인칭 모드 남은 시간 표시
@@ -381,10 +439,11 @@ setInterval(() => {
 
 // 공통 작업 처리
 async function action(fn, refresh = true) {
-  if (busy || !online) {
+  if (busy || stopping || !online) {
     return;
   }
 
+  ++generation;
   busy = true;
 
   controls();
@@ -407,16 +466,31 @@ async function action(fn, refresh = true) {
 
 // 릴레이 ON / OFF
 $('on').onclick = () => action(async () => {
-  await api('/relay', 'POST', {
-    state: true
-  });
+  starting = api('/relay', 'POST', { state: true });
+  try {
+    await starting;
+  } finally {
+    starting = false;
+  }
 });
 
-$('off').onclick = () => action(async () => {
-  await api('/relay', 'POST', {
-    state: false
-  });
-});
+// Accept OFF even during unrelated requests. Preserve order with our own ON.
+$('off').onclick = async () => {
+  if (!online || stopping) return;
+  stopping = true;
+  ++generation;
+  controls();
+  try {
+    if (starting) await starting.catch(() => {});
+    await api('/relay', 'POST', { state: false });
+  } catch (e) {
+    notify('OFF 요청 실패: ' + e.message);
+  } finally {
+    stopping = false;
+    controls();
+    await poll();
+  }
+};
 
 
 // 설정 입력 필드 상태 동기화
@@ -812,8 +886,25 @@ $('networkForm').onsubmit = async e => {
 
 
 // Wi-Fi 네트워크 검색
-$('scan').onclick = () => action(async () => {
+// SSE 완료 이벤트가 누락되거나 REST 모드인 경우에도 검색 결과를 회수한다.
+function scheduleScan(delay) {
+  clearTimeout(scanTimer);
+  scanTimer = setTimeout(() => refreshScan().catch(e => {
+    scanDeadline = 0;
+    notify('검색 실패: ' + e.message);
+  }), delay);
+}
+
+async function refreshScan() {
   const result = await api('/wifi/scan');
+  if (result.scanning) {
+    if (performance.now() < scanDeadline) return scheduleScan(2000);
+    scanDeadline = 0;
+    return notify('검색 시간이 초과되었습니다.');
+  }
+  clearTimeout(scanTimer);
+  scanDeadline = 0;
+
 
   $('networks').replaceChildren();
 
@@ -832,8 +923,14 @@ $('scan').onclick = () => action(async () => {
   }
 
   if (!result.networks?.length) {
-    notify('검색 결과 없음 또는 검색 진행 중');
+    notify('검색 결과 없음');
   }
+}
+
+$('scan').onclick = () => action(async () => {
+  clearTimeout(scanTimer);
+  scanDeadline = performance.now() + 15000;
+  await refreshScan();
 });
 
 
@@ -925,8 +1022,8 @@ $('backup').onclick = () => action(async () => {
 $('restore').onclick = async () => {
   const f = $('restoreFile').files[0];
 
-  if (!f || f.size > 16384) {
-    return notify('16KB 이하 JSON 파일을 선택하세요.');
+  if (!f || f.size > 4096) {
+    return notify('4KB 이하 JSON 파일을 선택하세요.');
   }
 
   if (await confirmAction(
@@ -982,4 +1079,5 @@ initializeTheme();
 syncFields();
 captureAll();
 controls();
+connectEvents();
 poll();

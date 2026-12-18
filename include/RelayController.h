@@ -11,3 +11,4 @@ void relayStatus(JsonObject o);
 void relayConfigChanged(bool oldInch);
 
 bool relayIsOn();
+uint32_t relayRevision();

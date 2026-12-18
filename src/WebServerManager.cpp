@@ -2,124 +2,177 @@
 #include "RelayController.h"
 #include "WiFiManager.h"
 #include "WebServerManager.h"
-#include <ESP8266WebServer.h>
+#include <ESPAsyncWebServer.h>
 
-static ESP8266WebServer server(80);
-static bool rebootPending = false;
-static uint32_t rebootAt = 0;
+using Request = AsyncWebServerRequest;
+using Handler = void (*)(Request*);
+static AsyncWebServer server(80);
+static AsyncEventSource events("/api/events");
+static bool rebootPending = false, snapshotPending = false;
+static uint32_t rebootAt = 0, configRevision = 0;
+static constexpr size_t MAX_STREAMS = 2;
+static constexpr size_t MAX_BODY = 4096;
 
-static void sendJson(int code, JsonDocument& d) {
+static void sendJson(Request* req, int code, JsonDocument& d) {
     String s;
-
-    serializeJson(d, s);
-
-    server.sendHeader("Cache-Control", "no-store");
-    server.send(code, "application/json", s);
+    if (d.overflowed() || !s.reserve(measureJson(d)) || !serializeJson(d, s)) {
+        req->send(503);
+        return;
+    }
+    auto response = req->beginResponse(code, "application/json", s);
+    response->addHeader("Cache-Control", "no-store");
+    if (code == 401) {
+        response->addHeader("WWW-Authenticate", "Basic realm=\"ESP01S\"");
+    }
+    req->send(response);
 }
 
-static void result(int code, const char* msg) {
-    DynamicJsonDocument d(256);
-
+static void result(Request* req, int code, const char* msg) {
+    JsonDocument d;
     d["success"] = code < 400;
     d["message"] = msg;
-
-    sendJson(code, d);
+    sendJson(req, code, d);
 }
 
-static bool auth() {
+static bool auth(Request* req) {
     const char* password = cfg["adminPassword"].as<const char*>();
-
-    if (password && server.authenticate("admin", password)) {
-        return true;
-    }
-
-    server.sendHeader(
-        "WWW-Authenticate",
-        "Basic realm=\"ESP01S\""
-    );
-
-    result(401, "Authentication required");
-
+    if (password && req->authenticate("admin", password)) return true;
+    result(req, 401, "Authentication required");
     return false;
 }
 
-static bool guard(bool write = false) {
-    if (!auth()) {
-        return false;
-    }
-
+static bool guard(Request* req) {
+    if (!auth(req)) return false;
     if (rebootPending) {
-        result(503, "Restart pending");
+        result(req, 503, "Restart pending");
         return false;
     }
-
-    if (write) {
-        String origin = server.header("Origin"),
-               site = server.header("Sec-Fetch-Site");
-
-        if (
-            (origin.length() &&
-             origin != String("http://") + server.hostHeader()) ||
-            site == "cross-site" ||
-            site == "same-site"
-        ) {
-            result(403, "Cross-origin request denied");
-            return false;
-        }
-
-        if (!server.header("Content-Type").startsWith("application/json")) {
-            result(400, "JSON required");
-            return false;
-        }
+    const String& origin = req->header("Origin");
+    const String& site = req->header("Sec-Fetch-Site");
+    if ((origin.length() && origin != String("http://") + req->host()) ||
+        site == "cross-site" || site == "same-site") {
+        result(req, 403, "Cross-origin request denied");
+        return false;
     }
-
     return true;
 }
 
-static bool body(JsonDocument& d) {
-    String b = server.arg("plain");
+static bool jsonType(Request* req) {
+    String type = req->contentType();
+    int sep = type.indexOf(';');
+    if (sep >= 0) type.remove(sep);
+    type.trim();
+    return type.equalsIgnoreCase("application/json");
+}
 
-    if (b.length() > 16384) {
-        result(413, "Body too large");
+// The request owns _tempObject and frees it even on a partial upload.
+static void receiveBody(Request* req, uint8_t* data, size_t len, size_t index, size_t total) {
+    if (!total || total > MAX_BODY || total != req->contentLength() ||
+        index > total || len > total - index) return;
+    if (!index && !req->_tempObject && jsonType(req)) {
+        const char* password = cfg["adminPassword"].as<const char*>();
+        if (!password || !req->authenticate("admin", password)) return;
+        req->_tempObject = calloc(total + 1, 1);
+    }
+    if (req->_tempObject) memcpy(static_cast<char*>(req->_tempObject) + index, data, len);
+}
+
+static bool body(Request* req, JsonDocument& d) {
+    const char* data = static_cast<const char*>(req->_tempObject);
+    if (!data || deserializeJson(d, data, req->contentLength(),
+                                 DeserializationOption::NestingLimit(8)) ||
+        !d.is<JsonObject>()) {
+        result(req, 400, "Invalid JSON");
         return false;
     }
-
-    if (
-        deserializeJson(
-            d,
-            b,
-            DeserializationOption::NestingLimit(8)
-        ) ||
-        !d.is<JsonObject>()
-    ) {
-        result(400, "Invalid JSON");
-        return false;
-    }
-
     return true;
 }
 
-static void status() {
-    if (!guard()) {
-        return;
-    }
+// ESP8266 cooperative callbacks only enqueue work. Keep FIFO order so an
+// earlier ON cannot execute after a later OFF. Reserve one slot for relay writes.
+struct Job {
+    AsyncWebServerRequestPtr request;
+    Handler run;
+};
+static constexpr size_t QUEUE_SIZE = 4;
+static Job jobs[QUEUE_SIZE];
+static size_t head = 0, queued = 0;
 
-    DynamicJsonDocument d(1536);
+static void route(const char* path, WebRequestMethodComposite method, Handler run) {
+    server.on(path, method, [run](Request* req) {
+        if (!guard(req)) return;
+        if (req->method() != HTTP_GET) {
+            if (!jsonType(req) || !req->contentLength() || req->hasHeader("Transfer-Encoding"))
+                return result(req, 400, "JSON with Content-Length required");
+            if (req->contentLength() > MAX_BODY) return result(req, 413, "Body too large");
+            if (!req->_tempObject) return result(req, 503, "Body unavailable");
+        }
+        const bool relayWrite = req->method() == HTTP_POST && req->url() == "/api/relay";
+        if (queued >= QUEUE_SIZE - (relayWrite ? 0 : 1)) return result(req, 503, "Queue full");
+        jobs[(head + queued) % QUEUE_SIZE] = {req->pause(), run};
+        ++queued;
+    }, nullptr, receiveBody);
+}
 
-    relayStatus(d.createNestedObject("relay"));
-    wifiStatus(d.createNestedObject("wifi"));
+static void processNext() {
+    if (!queued) return;
+    Job job = std::move(jobs[head]);
+    head = (head + 1) % QUEUE_SIZE;
+    --queued;
+    auto req = job.request.lock();
+    // Password or reboot state may have changed while waiting.
+    if (req && guard(req.get())) job.run(req.get());
+}
 
+static void snapshot(JsonDocument& d) {
+    relayStatus(d["relay"].to<JsonObject>());
+    wifiStatus(d["wifi"].to<JsonObject>());
     d["system"]["uptime"] = millis() / 1000;
-
-    sendJson(200, d);
+    d["configRevision"] = configRevision;
+    d["scanRevision"] = wifiScanRevision();
 }
 
-static void getConfig() {
-    if (!guard()) {
-        return;
-    }
+static void status(Request* req) {
+    JsonDocument d;
+    snapshot(d);
+    sendJson(req, 200, d);
+}
 
-    DynamicJsonDocument d(JSON_CAP);
+// Publish complete, non-secret status on changes. A periodic snapshot also
+// repairs a dropped event without keeping per-client history on the MCU.
+static void publishEvents() {
+    static uint32_t last = 0, relayRev = 0, configRev = 0, scanRev = 0;
+    static uint32_t ip = 0, apIp = 0;
+    static int clients = -1;
+    if (!events.count() || rebootPending) return;
+    const uint32_t now = millis();
+    const uint32_t sta = WiFi.status() == WL_CONNECTED ? uint32_t(WiFi.localIP()) : 0;
+    const uint32_t ap = uint32_t(WiFi.softAPIP());
+    const int count = WiFi.softAPgetStationNum();
+    const char* name = snapshotPending ? "snapshot" :
+        relayRev != relayRevision() ? "relay" :
+        configRev != configRevision ? "configChanged" :
+        scanRev != wifiScanRevision() ? "scanComplete" :
+        ip != sta || apIp != ap || clients != count ? "wifi" :
+        now - last >= 15000 ? "heartbeat" : nullptr;
+    if (!name) return;
+    snapshotPending = false;
+    JsonDocument d;
+    snapshot(d);
+    String s;
+    if (d.overflowed() || !s.reserve(measureJson(d)) || !serializeJson(d, s)) return;
+    last = now;
+    relayRev = relayRevision();
+    configRev = configRevision;
+    scanRev = wifiScanRevision();
+    ip = sta;
+    apIp = ap;
+    clients = count;
+    events.send(s, name, 0, 5000);
+}
+
+static void getConfig(Request* req) {
+    JsonDocument d;
 
     d.set(cfg);
 
@@ -127,17 +180,13 @@ static void getConfig() {
     d["wifi"]["sta"].remove("password");
     d["wifi"]["ap"].remove("password");
 
-    sendJson(200, d);
+    sendJson(req, 200, d);
 }
 
-static void putConfig() {
-    if (!guard(true)) {
-        return;
-    }
+static void putConfig(Request* req) {
+    JsonDocument p, next;
 
-    DynamicJsonDocument p(JSON_CAP), next(JSON_CAP);
-
-    if (!body(p)) {
+    if (!body(req, p)) {
         return;
     }
 
@@ -153,7 +202,7 @@ static void putConfig() {
         next.overflowed() ||
         !validate(next.as<JsonObjectConst>())
     ) {
-        result(400, "Invalid configuration");
+        result(req, 400, "Invalid configuration");
         return;
     }
 
@@ -161,52 +210,37 @@ static void putConfig() {
         next["relay"]["bootMode"] = "OFF";
     }
 
-    String oldNet, newNet;
+    const bool net = cfg["wifi"].as<JsonObjectConst>() != next["wifi"].as<JsonObjectConst>() ||
+                     cfg["device"]["hostname"] != next["device"]["hostname"];
 
-    serializeJson(cfg["wifi"], oldNet);
-    serializeJson(next["wifi"], newNet);
-
-    bool net =
-        oldNet != newNet ||
-        cfg["device"]["hostname"].as<String>() !=
-        next["device"]["hostname"].as<String>();
-
-    String oldAll, newAll;
-
-    serializeJson(cfg, oldAll);
-    serializeJson(next, newAll);
-
-    if (oldAll == newAll) {
-        result(200, "Unchanged");
+    if (cfg.as<JsonObjectConst>() == next.as<JsonObjectConst>()) {
+        result(req, 200, "Unchanged");
         return;
     }
 
     bool oldInch = cfg["relay"]["inching"]["enabled"];
 
     if (!saveConfig(next)) {
-        result(500, "Save failed");
+        result(req, 500, "Save failed");
         return;
     }
 
-    cfg.set(next);
+    swap(cfg, next);
+    ++configRevision;
 
     relayConfigChanged(oldInch);
 
-    result(200, "Saved");
+    result(req, 200, "Saved");
 
     if (net) {
         wifiSchedule();
     }
 }
 
-static void changeAdminPassword() {
-    if (!guard(true)) {
-        return;
-    }
-
+static void changeAdminPassword(Request* req) {
     JsonDocument request;
 
-    if (!body(request)) {
+    if (!body(req, request)) {
         return;
     }
 
@@ -214,32 +248,32 @@ static void changeAdminPassword() {
     const auto replacement = request["newPassword"].as<JsonString>();
 
     if (request.size() != 2 || !current || !current.size() || !replacement) {
-        result(400, "Current and new passwords are required");
+        result(req, 400, "Current and new passwords are required");
         return;
     }
 
     const auto saved = cfg["adminPassword"].as<JsonString>();
 
     if (current != saved) {
-        result(422, "Current password is incorrect");
+        result(req, 422, "Current password is incorrect");
         return;
     }
 
     if (replacement.size() < 4 || replacement.size() > 32) {
-        result(400, "New password must be 4 to 32 characters");
+        result(req, 400, "New password must be 4 to 32 characters");
         return;
     }
 
     for (size_t i = 0; i < replacement.size(); ++i) {
         const char c = replacement.c_str()[i];
         if (c < '!' || c > '~') {
-            result(400, "New password must use printable ASCII without spaces");
+            result(req, 400, "New password must use printable ASCII without spaces");
             return;
         }
     }
 
     if (replacement == saved) {
-        result(400, "New password must differ from the current password");
+        result(req, 400, "New password must differ from the current password");
         return;
     }
 
@@ -247,32 +281,27 @@ static void changeAdminPassword() {
 
     if (!next.set(cfg) || !next["adminPassword"].set(replacement) ||
         next.overflowed() || !saveConfig(next)) {
-        result(500, "Save failed");
+        result(req, 500, "Save failed");
         return;
     }
 
     swap(cfg, next);
-    result(200, "Password changed");
+    events.close();
+    result(req, 200, "Password changed");
 }
 
-static void staticFile(const char* path, const char* mime) {
-    if (!auth()) {
+static void staticFile(Request* req, const char* path, const char* mime) {
+    if (!auth(req)) {
         return;
     }
 
     if (fsOK && LittleFS.exists(path)) {
-        File f = LittleFS.open(path, "r");
-
-        if (f) {
-            server.streamFile(f, mime);
-            f.close();
-
-            return;
-        }
+        req->send(LittleFS, path, mime);
+        return;
     }
 
     if (!strcmp(path, "/index.html")) {
-        server.send(
+        req->send(
             503,
             "text/html; charset=utf-8",
             "<!doctype html>"
@@ -283,128 +312,101 @@ static void staticFile(const char* path, const char* mime) {
             "<p><a href='/api/status'>Status</a></p>"
         );
     } else {
-        result(404, "File unavailable");
+        result(req, 404, "File unavailable");
     }
 }
 
 void webInit() {
     Serial.println("HTTP user: admin");
     Serial.println("HTTP password: " + cfg["adminPassword"].as<String>());
-    Serial.println(
-        "AP password: " +
-        cfg["wifi"]["ap"]["password"].as<String>()
-    );
+    Serial.println("AP password: " + cfg["wifi"]["ap"]["password"].as<String>());
 
-    server.collectHeaders(
-        "Origin", 
-        "Sec-Fetch-Site", 
-        "Content-Type"
-    );
-
-    // Static web files
-    server.on("/", HTTP_GET, [] {
-        staticFile("/index.html", "text/html; charset=utf-8");
+    events.addMiddleware([](Request* req, ArMiddlewareNext next) {
+        if (!guard(req)) return;
+        if (events.count() >= MAX_STREAMS) return result(req, 503, "Stream limit");
+        next();
     });
-
-    server.on("/index.html", HTTP_GET, [] {
-        staticFile("/index.html", "text/html; charset=utf-8");
+    events.onConnect([](AsyncEventSourceClient* client) {
+        if (events.count() >= MAX_STREAMS || rebootPending) client->close();
+        else snapshotPending = true;
     });
+    server.addHandler(&events);
 
-    server.on("/style.css", HTTP_GET, [] {
-        staticFile("/style.css", "text/css");
-    });
-
-    server.on("/script.js", HTTP_GET, [] {
-        staticFile("/script.js", "application/javascript");
-    });
+    server.on("/", HTTP_GET, [](Request* req) { staticFile(req, "/index.html", "text/html; charset=utf-8"); });
+    server.on("/index.html", HTTP_GET, [](Request* req) { staticFile(req, "/index.html", "text/html; charset=utf-8"); });
+    server.on("/style.css", HTTP_GET, [](Request* req) { staticFile(req, "/style.css", "text/css"); });
+    server.on("/script.js", HTTP_GET, [](Request* req) { staticFile(req, "/script.js", "application/javascript"); });
 
     // Status and configuration API
-    server.on("/api/status", HTTP_GET, status);
-    server.on("/api/config", HTTP_GET, getConfig);
-    server.on("/api/config", HTTP_PUT, putConfig);
-    server.on("/api/system/admin-password", HTTP_PUT, changeAdminPassword);
+    route("/api/status", HTTP_GET, status);
+    route("/api/config", HTTP_GET, getConfig);
+    route("/api/config", HTTP_PUT, putConfig);
+    route("/api/system/admin-password", HTTP_PUT, changeAdminPassword);
 
     // Relay API
-    server.on("/api/relay", HTTP_GET, [] {
-        if (!guard()) {
-            return;
-        }
-
-        DynamicJsonDocument d(512);
+    route("/api/relay", HTTP_GET, [](Request* req) {
+        JsonDocument d;
 
         relayStatus(d.to<JsonObject>());
 
-        sendJson(200, d);
+        sendJson(req, 200, d);
     });
 
-    server.on("/api/relay", HTTP_POST, [] {
-        if (!guard(true)) {
-            return;
-        }
+    route("/api/relay", HTTP_POST, [](Request* req) {
+        JsonDocument p;
 
-        DynamicJsonDocument p(256);
-
-        if (!body(p)) {
+        if (!body(req, p)) {
             return;
         }
 
         if (p.size() != 1 || !p["state"].is<bool>()) {
-            result(400, "Boolean state required");
+            result(req, 400, "Boolean state required");
             return;
         }
 
         if (safeMode && p["state"].as<bool>()) {
-            result(503, "Safe mode");
+            result(req, 503, "Safe mode");
             return;
         }
 
         relaySet(p["state"].as<bool>());
 
-        DynamicJsonDocument d(512);
+        JsonDocument d;
 
         relayStatus(d.to<JsonObject>());
 
         d["success"] = true;
 
-        sendJson(200, d);
+        sendJson(req, 200, d);
     });
 
     // Wi-Fi API
-    server.on("/api/wifi/scan", HTTP_GET, [] {
-        if (!guard()) {
-            return;
-        }
-
-        DynamicJsonDocument d(4096);
+    route("/api/wifi/scan", HTTP_GET, [](Request* req) {
+        JsonDocument d;
 
         wifiScan(d.to<JsonObject>());
 
-        sendJson(200, d);
+        sendJson(req, 200, d);
     });
 
-    server.on("/api/wifi/status", HTTP_GET, [] {
-        if (!guard()) {
-            return;
-        }
-
-        DynamicJsonDocument d(512);
+    route("/api/wifi/status", HTTP_GET, [](Request* req) {
+        JsonDocument d;
 
         wifiStatus(d.to<JsonObject>());
 
-        sendJson(200, d);
+        sendJson(req, 200, d);
     });
 
     // System information API
-    server.on("/api/system/info", HTTP_GET, [] {
-        if (!guard()) {
-            return;
-        }
+    route("/api/system/info", HTTP_GET, [](Request* req) {
+        JsonDocument d;
 
-        DynamicJsonDocument d(1024);
-
-        d["firmware"] = "1.1.0-dev";
+        d["firmware"] = "1.2.0-dev";
         d["flashBytes"] = ESP.getFlashChipRealSize();
         d["freeHeap"] = ESP.getFreeHeap();
+        d["maxFreeBlock"] = ESP.getMaxFreeBlockSize();
+        d["heapFragmentation"] = ESP.getHeapFragmentation();
+        d["streams"] = events.count();
         d["mac"] = WiFi.macAddress();
         d["resetReason"] = ESP.getResetReason();
         d["safeMode"] = safeMode;
@@ -416,66 +418,55 @@ void webInit() {
             d["fsUsed"] = i.usedBytes;
         }
 
-        sendJson(200, d);
+        sendJson(req, 200, d);
     });
 
     // System reboot API
-    server.on("/api/system/reboot", HTTP_POST, [] {
-        if (!guard(true)) {
-            return;
-        }
+    route("/api/system/reboot", HTTP_POST, [](Request* req) {
+        JsonDocument p;
 
-        DynamicJsonDocument p(256);
-
-        if (!body(p)) {
+        if (!body(req, p)) {
             return;
         }
 
         relayShutdown();
 
-        result(200, "Restarting");
+        result(req, 200, "Restarting");
 
         rebootPending = true;
+        events.close();
         rebootAt = millis();
     });
 
     // Factory reset API
-    server.on("/api/system/reset", HTTP_POST, [] {
-        if (!guard(true)) {
-            return;
-        }
+    route("/api/system/reset", HTTP_POST, [](Request* req) {
+        JsonDocument p;
 
-        DynamicJsonDocument p(256);
-
-        if (!body(p)) {
+        if (!body(req, p)) {
             return;
         }
 
         relayShutdown();
 
         if (!resetConfig()) {
-            result(500, "Reset failed");
+            result(req, 500, "Reset failed");
             return;
         }
 
-        result(200, "Resetting");
+        result(req, 200, "Resetting");
 
         rebootPending = true;
+        events.close();
         rebootAt = millis();
     });
 
-    // Not found handler
-    server.onNotFound([] {
-        result(404, "Not found");
-    });
-
+    server.onNotFound([](Request* req) { result(req, 404, "Not found"); });
     server.begin();
 }
 
 void webUpdate() {
-    server.handleClient();
-
-    if (rebootPending && millis() - rebootAt >= 750) {
-        ESP.restart();
-    }
+    processNext();
+    relayUpdate();
+    publishEvents();
+    if (rebootPending && millis() - rebootAt >= 750) ESP.restart();
 }
