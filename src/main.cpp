@@ -26,9 +26,8 @@ void setup() {
 }
 
 void loop() {
-    relayUpdate();
-    wifiUpdate();
     webUpdate();
+    wifiUpdate();
 
     yield();
 }

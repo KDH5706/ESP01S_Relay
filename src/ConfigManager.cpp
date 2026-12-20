@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "ConfigPolicy.h"
 
 JsonDocument cfg;
 
@@ -178,7 +179,7 @@ bool mergePatch(
                 continue;
             }
 
-            dst[k].set(v);
+            if (!dst[k].set(v)) return false;
         }
     }
 
@@ -208,11 +209,11 @@ static bool readConfig(const char* path, JsonDocument& d) {
 
     // Ignore the AP switch stored by older firmware.
     d["wifi"]["ap"].as<JsonObject>().remove("enabled");
-    return validate(d.as<JsonObjectConst>());
+    return !d.overflowed() && validate(d.as<JsonObjectConst>());
 }
 
-bool saveConfig(JsonDocument& d) {
-    if (!fsOK || !validate(d.as<JsonObjectConst>())) {
+static bool writeTemp(JsonDocument& d) {
+    if (!fsOK || d.overflowed() || !validate(d.as<JsonObjectConst>())) {
         return false;
     }
 
@@ -231,11 +232,18 @@ bool saveConfig(JsonDocument& d) {
 
     if (
         n != measureJson(d) ||
-        !readConfig("/config.tmp", check)
+        !readConfig("/config.tmp", check) ||
+        d.as<JsonObjectConst>() != check.as<JsonObjectConst>()
     ) {
         return false;
     }
 
+    return true;
+}
+
+bool saveConfig(JsonDocument& d) {
+    if (!writeTemp(d)) return false;
+    JsonDocument check;
     if (LittleFS.exists("/config.json")) {
         if (readConfig("/config.json", check)) {
             if (
@@ -248,14 +256,15 @@ bool saveConfig(JsonDocument& d) {
             if (!LittleFS.rename("/config.json", "/config.bak")) {
                 return false;
             }
-        } else if (!LittleFS.remove("/config.json")) {
-            return false;
         }
+        // Invalid/unreadable primary: retain it until atomic replacement.
+        // Do not delete it merely because validation ran out of memory.
     }
 
     if (!LittleFS.rename("/config.tmp", "/config.json")) {
-        if (LittleFS.exists("/config.bak")) {
-            LittleFS.rename("/config.bak", "/config.json");
+        if (!LittleFS.exists("/config.json")) {
+            if (!LittleFS.exists("/config.bak") ||
+                !LittleFS.rename("/config.bak", "/config.json")) safeMode = true;
         }
 
         return false;
@@ -277,7 +286,7 @@ void loadConfig() {
     }
 
     if (fsOK && readConfig("/config.bak", cfg)) {
-        saveConfig(cfg);
+        if (!saveConfig(cfg)) safeMode = true;
         return;
     }
 
@@ -292,21 +301,18 @@ void loadConfig() {
 
 bool resetConfig() {
     JsonDocument d;
-
     defaults(d);
 
-    if (!saveConfig(d)) {
-        return false;
-    }
+    // Verify the new configuration before touching either committed file.
+    if (!writeTemp(d)) return false;
 
-    if (
-        LittleFS.exists("/config.bak") &&
-        !LittleFS.remove("/config.bak")
-    ) {
-        return false;
-    }
-
-    cfg.set(d);
-
+    // Remove the old credential backup BEFORE commit. If removal fails,
+    // report failure with the existing primary and RAM still unchanged.
+    if (!commitReset(LittleFS, []() {
+        JsonDocument primary;
+        return readConfig("/config.json", primary);
+    })) return false;
+    // The commit is complete; swap does not allocate.
+    swap(cfg, d);
     return true;
 }

@@ -164,7 +164,10 @@ async function api(path, method = 'GET', body) {
     });
 
     if (!r.ok) {
-      throw Object.assign(Error('HTTP ' + r.status), { status: r.status });
+      // Keep the HTTP code and surface server-side conflict/busy details.
+      let detail = '';
+      try { detail = (await r.json()).message || ''; } catch {}
+      throw Object.assign(Error('HTTP ' + r.status + (detail ? ': ' + detail : '')), { status: r.status });
     }
 
     const data = await r.json();

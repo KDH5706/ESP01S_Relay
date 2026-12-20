@@ -36,6 +36,12 @@ void relaySet(bool on) {
     if (!on || safeMode) {
         running = false;
         output(false);
+        // An explicit OFF can repair stale RESTORE data even if already OFF.
+        if (!safeMode && !inch() && cfg["relay"]["bootMode"] == "RESTORE" &&
+            cfg["relay"]["lastState"].as<bool>() && !dirty) {
+            dirty = true;
+            changed = millis();
+        }
         return;
     }
 
@@ -72,13 +78,17 @@ void relayBoot() {
     dirty = false;
 }
 
-void relayUpdate() {
+void relayTick() {
+    if (safeMode && state) relaySet(false);
     if (running && uint32_t(millis() - started) >= active) {
         relaySet(false);
     }
+}
 
+void relayUpdate() {
+    relayTick();
     if (
-        dirty &&
+        !safeMode && dirty &&
         !running &&
         uint32_t(millis() - changed) >= 2000
     ) {
@@ -109,7 +119,7 @@ void relayConfigChanged(bool oldInch) {
 }
 
 void relayStatus(JsonObject o) {
-    relayUpdate();
+    relayTick();
 
     o["state"] = state;
     o["gpio"] = RELAY_PIN;
@@ -132,4 +142,22 @@ void relayShutdown() {
     running = false;
     output(false);
     dirty = false;
+}
+
+// Preserve the actual pre-shutdown state for an intentional reboot, even
+// within the two-second debounce window. De-energize before flash I/O.
+bool relayPrepareReboot() {
+    const bool restore = !safeMode && !inch() &&
+        cfg["relay"]["bootMode"] == "RESTORE";
+    const bool previous = state;
+    relayShutdown();
+    if (!restore || cfg["relay"]["lastState"].as<bool>() == previous) return true;
+    const bool old = cfg["relay"]["lastState"].as<bool>();
+    cfg["relay"]["lastState"] = previous;
+    if (saveConfig(cfg)) return true;
+    cfg["relay"]["lastState"] = old;
+    // Reboot was cancelled. The current OFF output is the new desired state.
+    dirty = true;
+    changed = millis();
+    return false;
 }

@@ -37,7 +37,7 @@ function setup(sse = true) {
     clearTimeout(fn) { timers.delete(fn); },
     fetch(url, options) {
       return new Promise(resolve => requests.push({
-        url, options, reply: data => resolve({ ok: true, json: async () => data })
+        url, options, reply: (data, status = 200) => resolve({ ok: status >= 200 && status < 300, status, json: async () => data })
       }));
     }
   };
@@ -93,5 +93,13 @@ function setup(sse = true) {
   await tick();
   legacy.intervals[5000]();
   assert.equal(legacy.requests.length, 2);
-  console.log('PASS: snapshot, stale REST, relay, fallback, reconnect, ON/OFF order, heartbeat timeout, no SSE');
+  const conflict = setup();
+  conflict.sources[0].emit('snapshot', status(false));
+  conflict.requests[0].reply(status(false));
+  await tick();
+  const conflictOn = conflict.nodes.on.onclick();
+  conflict.requests[1].reply({success:false, message:'ON superseded by OFF'}, 409);
+  await conflictOn;
+  assert.match(conflict.nodes.toast.textContent, /409.*ON superseded by OFF/);
+  console.log('PASS: snapshot, stale REST, relay, fallback, reconnect, ON/OFF order, heartbeat timeout, no SSE, HTTP conflict detail');
 })().catch(error => { console.error(error); process.exitCode = 1; });

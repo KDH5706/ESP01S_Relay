@@ -3,6 +3,9 @@
 #include "WiFiManager.h"
 #include "WebServerManager.h"
 #include <ESPAsyncWebServer.h>
+#include "RequestPolicy.h"
+#include "ConfigPolicy.h"
+#include "JsonBudget.h"
 
 using Request = AsyncWebServerRequest;
 using Handler = void (*)(Request*);
@@ -11,7 +14,9 @@ static AsyncEventSource events("/api/events");
 static bool rebootPending = false, snapshotPending = false;
 static uint32_t rebootAt = 0, configRevision = 0;
 static constexpr size_t MAX_STREAMS = 2;
-static constexpr size_t MAX_BODY = 4096;
+static constexpr size_t MAX_BODY = BodyPool::MAX_BODY;
+static BodyPool bodies;
+static RelayAdmission relayAdmission;
 
 static void sendJson(Request* req, int code, JsonDocument& d) {
     String s;
@@ -20,6 +25,7 @@ static void sendJson(Request* req, int code, JsonDocument& d) {
         return;
     }
     auto response = req->beginResponse(code, "application/json", s);
+    if (!response) { req->send(503); return; }
     response->addHeader("Cache-Control", "no-store");
     if (code == 401) {
         response->addHeader("WWW-Authenticate", "Basic realm=\"ESP01S\"");
@@ -65,63 +71,142 @@ static bool jsonType(Request* req) {
     return type.equalsIgnoreCase("application/json");
 }
 
-// The request owns _tempObject and frees it even on a partial upload.
+// Reserve bounded payload storage before queue admission. The disconnect
+// callback captures a token, so a stale callback cannot free a reused slot.
+static bool isRelayWrite(Request* req) {
+    return req->method() == HTTP_POST && req->url() == "/api/relay";
+}
+
+static void releaseBody(Request* req) {
+    if (auto* slot = bodies.find(req)) bodies.release(req, slot->token);
+}
+
 static void receiveBody(Request* req, uint8_t* data, size_t len, size_t index, size_t total) {
-    if (!total || total > MAX_BODY || total != req->contentLength() ||
-        index > total || len > total - index) return;
-    if (!index && !req->_tempObject && jsonType(req)) {
+    if (req->method() == HTTP_GET || !total || total > MAX_BODY ||
+        total != req->contentLength() || index > total || len > total - index) return;
+    auto* slot = bodies.find(req);
+    if (!index && !slot && jsonType(req) && !req->hasHeader("Transfer-Encoding") && !rebootPending) {
         const char* password = cfg["adminPassword"].as<const char*>();
         if (!password || !req->authenticate("admin", password)) return;
-        req->_tempObject = calloc(total + 1, 1);
+        slot = bodies.start(req, total, isRelayWrite(req), millis(), relayAdmission.epoch());
+        if (slot) {
+            const uint32_t token = slot->token;
+            req->onDisconnect([req, token]() { bodies.release(req, token); });
+        }
     }
-    if (req->_tempObject) memcpy(static_cast<char*>(req->_tempObject) + index, data, len);
+    if (slot && !bodies.append(*slot, data, len, index, total)) releaseBody(req);
 }
 
 static bool body(Request* req, JsonDocument& d) {
-    const char* data = static_cast<const char*>(req->_tempObject);
-    if (!data || deserializeJson(d, data, req->contentLength(),
-                                 DeserializationOption::NestingLimit(8)) ||
-        !d.is<JsonObject>()) {
+    auto* slot = bodies.find(req);
+    if (!slot || !slot->complete()) {
+        releaseBody(req);
+        result(req, 503, "Body unavailable");
+        return false;
+    }
+    const auto error = deserializeJson(d, slot->data, slot->total,
+                                       DeserializationOption::NestingLimit(8));
+    releaseBody(req);
+    if (error == DeserializationError::NoMemory || d.overflowed()) {
+        result(req, 503, "JSON memory unavailable");
+        return false;
+    }
+    if (error || !d.is<JsonObject>()) {
         result(req, 400, "Invalid JSON");
         return false;
     }
     return true;
 }
 
-// ESP8266 cooperative callbacks only enqueue work. Keep FIFO order so an
-// earlier ON cannot execute after a later OFF. Reserve one slot for relay writes.
+// Three ordinary FIFO jobs plus an independent OFF slot. Relay bodies are
+// parsed at admission and discarded immediately. Hardware remains main-loop only.
 struct Job {
     AsyncWebServerRequestPtr request;
-    Handler run;
+    Handler run = nullptr;
+    bool on = false;
+    uint32_t epoch = 0;
 };
-static constexpr size_t QUEUE_SIZE = 4;
-static Job jobs[QUEUE_SIZE];
-static size_t head = 0, queued = 0;
+static constexpr size_t QUEUE_SIZE = 3;
+static RequestFifo<Job, QUEUE_SIZE> jobs;
+static AsyncWebServerRequestPtr offRequest;
+
+static void relayReply(Request* req) {
+    JsonDocument d;
+    relayStatus(d.to<JsonObject>());
+    d["success"] = true;
+    sendJson(req, 200, d);
+}
 
 static void route(const char* path, WebRequestMethodComposite method, Handler run) {
     server.on(path, method, [run](Request* req) {
-        if (!guard(req)) return;
+        if (!guard(req)) { releaseBody(req); return; }
         if (req->method() != HTTP_GET) {
-            if (!jsonType(req) || !req->contentLength() || req->hasHeader("Transfer-Encoding"))
-                return result(req, 400, "JSON with Content-Length required");
-            if (req->contentLength() > MAX_BODY) return result(req, 413, "Body too large");
-            if (!req->_tempObject) return result(req, 503, "Body unavailable");
+            if (!jsonType(req) || !req->contentLength() || req->hasHeader("Transfer-Encoding")) {
+                releaseBody(req); return result(req, 400, "JSON with Content-Length required");
+            }
+            if (req->contentLength() > MAX_BODY) {
+                releaseBody(req); return result(req, 413, "Body too large");
+            }
+            auto* slot = bodies.find(req);
+            if (!slot || !slot->complete()) {
+                releaseBody(req); return result(req, 503, "Body unavailable");
+            }
         }
-        const bool relayWrite = req->method() == HTTP_POST && req->url() == "/api/relay";
-        if (queued >= QUEUE_SIZE - (relayWrite ? 0 : 1)) return result(req, 503, "Queue full");
-        jobs[(head + queued) % QUEUE_SIZE] = {req->pause(), run};
-        ++queued;
+        const bool relayWrite = isRelayWrite(req);
+        uint32_t epoch = relayAdmission.epoch();
+        if (relayWrite) {
+            epoch = bodies.find(req)->epoch;
+            JsonBudget budget;
+            JsonDocument p(&budget);
+            if (!body(req, p)) return;
+            if (p.size() != 1 || !p["state"].is<bool>())
+                return result(req, 400, "Boolean state required");
+            if (!p["state"].as<bool>()) {
+                if (!relayAdmission.acceptOff()) return result(req, 503, "OFF already pending");
+                offRequest = req->pause();
+                return;
+            }
+            if (!relayAdmission.allowsOn(epoch))
+                return result(req, 409, "ON superseded by OFF");
+        }
+        if (jobs.full()) {
+            releaseBody(req); return result(req, 503, "Queue full");
+        }
+        Job job;
+        job.request = req->pause();
+        job.run = run;
+        job.on = relayWrite;
+        job.epoch = epoch;
+        jobs.push(std::move(job));
     }, nullptr, receiveBody);
 }
 
 static void processNext() {
-    if (!queued) return;
-    Job job = std::move(jobs[head]);
-    head = (head + 1) % QUEUE_SIZE;
-    --queued;
+    if (relayAdmission.pending()) {
+        // Once authenticated and admitted, OFF remains effective even if the
+        // browser disconnects. An earlier ON can never execute afterwards.
+        relaySet(false);
+        auto req = offRequest.lock();
+        offRequest = AsyncWebServerRequestPtr{};
+        relayAdmission.completeOff();
+        if (req && guard(req.get())) relayReply(req.get());
+        return;
+    }
+    Job job;
+    if (!jobs.pop(job)) return;
     auto req = job.request.lock();
-    // Password or reboot state may have changed while waiting.
-    if (req && guard(req.get())) job.run(req.get());
+    if (!req) return; // Disconnect callback releases the body.
+    if (!guard(req.get())) { releaseBody(req.get()); return; }
+    if (job.on) {
+        if (!relayAdmission.allowsOn(job.epoch))
+            return result(req.get(), 409, "ON superseded by OFF");
+        if (safeMode) return result(req.get(), 503, "Safe mode");
+        relaySet(true);
+        relayReply(req.get());
+    } else {
+        job.run(req.get());
+        releaseBody(req.get());
+    }
 }
 
 static void snapshot(JsonDocument& d) {
@@ -156,11 +241,11 @@ static void publishEvents() {
         ip != sta || apIp != ap || clients != count ? "wifi" :
         now - last >= 15000 ? "heartbeat" : nullptr;
     if (!name) return;
-    snapshotPending = false;
     JsonDocument d;
     snapshot(d);
     String s;
     if (d.overflowed() || !s.reserve(measureJson(d)) || !serializeJson(d, s)) return;
+    snapshotPending = false;
     last = now;
     relayRev = relayRevision();
     configRev = configRevision;
@@ -174,7 +259,7 @@ static void publishEvents() {
 static void getConfig(Request* req) {
     JsonDocument d;
 
-    d.set(cfg);
+    if (!d.set(cfg) || d.overflowed()) return result(req, 503, "JSON memory unavailable");
 
     d.remove("adminPassword");
     d["wifi"]["sta"].remove("password");
@@ -184,7 +269,8 @@ static void getConfig(Request* req) {
 }
 
 static void putConfig(Request* req) {
-    JsonDocument p, next;
+    JsonBudget budget;
+    JsonDocument p(&budget), next;
 
     if (!body(req, p)) {
         return;
@@ -192,7 +278,7 @@ static void putConfig(Request* req) {
 
     // Allow older UI clients and backups to omit or send the former AP switch.
     p["wifi"]["ap"].as<JsonObject>().remove("enabled");
-    next.set(cfg);
+    if (!next.set(cfg)) return result(req, 503, "JSON memory unavailable");
 
     if (
         !mergePatch(
@@ -206,6 +292,7 @@ static void putConfig(Request* req) {
         return;
     }
 
+    p.clear();
     if (next["relay"]["inching"]["enabled"].as<bool>()) {
         next["relay"]["bootMode"] = "OFF";
     }
@@ -213,12 +300,16 @@ static void putConfig(Request* req) {
     const bool net = cfg["wifi"].as<JsonObjectConst>() != next["wifi"].as<JsonObjectConst>() ||
                      cfg["device"]["hostname"] != next["device"]["hostname"];
 
+    const bool oldInch = cfg["relay"]["inching"]["enabled"].as<bool>();
+    if (next["relay"]["bootMode"] == "RESTORE") {
+        // An inching-mode transition always turns the output OFF.
+        const bool newInch = next["relay"]["inching"]["enabled"].as<bool>();
+        next["relay"]["lastState"] = restoreStateForConfig(relayIsOn(), oldInch, newInch);
+    }
     if (cfg.as<JsonObjectConst>() == next.as<JsonObjectConst>()) {
         result(req, 200, "Unchanged");
         return;
     }
-
-    bool oldInch = cfg["relay"]["inching"]["enabled"];
 
     if (!saveConfig(next)) {
         result(req, 500, "Save failed");
@@ -238,7 +329,8 @@ static void putConfig(Request* req) {
 }
 
 static void changeAdminPassword(Request* req) {
-    JsonDocument request;
+    JsonBudget budget;
+    JsonDocument request(&budget);
 
     if (!body(req, request)) {
         return;
@@ -280,11 +372,13 @@ static void changeAdminPassword(Request* req) {
     JsonDocument next;
 
     if (!next.set(cfg) || !next["adminPassword"].set(replacement) ||
-        next.overflowed() || !saveConfig(next)) {
+        next.overflowed()) {
         result(req, 500, "Save failed");
         return;
     }
 
+    request.clear();
+    if (!saveConfig(next)) return result(req, 500, "Save failed");
     swap(cfg, next);
     events.close();
     result(req, 200, "Password changed");
@@ -318,8 +412,7 @@ static void staticFile(Request* req, const char* path, const char* mime) {
 
 void webInit() {
     Serial.println("HTTP user: admin");
-    Serial.println("HTTP password: " + cfg["adminPassword"].as<String>());
-    Serial.println("AP password: " + cfg["wifi"]["ap"]["password"].as<String>());
+    Serial.println("HTTP/AP passwords are not logged");
 
     events.addMiddleware([](Request* req, ArMiddlewareNext next) {
         if (!guard(req)) return;
@@ -327,7 +420,7 @@ void webInit() {
         next();
     });
     events.onConnect([](AsyncEventSourceClient* client) {
-        if (events.count() >= MAX_STREAMS || rebootPending) client->close();
+        if (events.count() > MAX_STREAMS || rebootPending) client->close();
         else snapshotPending = true;
     });
     server.addHandler(&events);
@@ -352,33 +445,8 @@ void webInit() {
         sendJson(req, 200, d);
     });
 
-    route("/api/relay", HTTP_POST, [](Request* req) {
-        JsonDocument p;
-
-        if (!body(req, p)) {
-            return;
-        }
-
-        if (p.size() != 1 || !p["state"].is<bool>()) {
-            result(req, 400, "Boolean state required");
-            return;
-        }
-
-        if (safeMode && p["state"].as<bool>()) {
-            result(req, 503, "Safe mode");
-            return;
-        }
-
-        relaySet(p["state"].as<bool>());
-
-        JsonDocument d;
-
-        relayStatus(d.to<JsonObject>());
-
-        d["success"] = true;
-
-        sendJson(req, 200, d);
-    });
+    // POST is handled by the priority admission/dispatch path.
+    route("/api/relay", HTTP_POST, nullptr);
 
     // Wi-Fi API
     route("/api/wifi/scan", HTTP_GET, [](Request* req) {
@@ -401,12 +469,14 @@ void webInit() {
     route("/api/system/info", HTTP_GET, [](Request* req) {
         JsonDocument d;
 
-        d["firmware"] = "1.2.0-dev";
+        d["firmware"] = "1.2.1-dev";
         d["flashBytes"] = ESP.getFlashChipRealSize();
         d["freeHeap"] = ESP.getFreeHeap();
         d["maxFreeBlock"] = ESP.getMaxFreeBlockSize();
         d["heapFragmentation"] = ESP.getHeapFragmentation();
         d["streams"] = events.count();
+        d["bodyBytes"] = bodies.bytes();
+        d["queuedRequests"] = jobs.size() + (relayAdmission.pending() ? 1 : 0);
         d["mac"] = WiFi.macAddress();
         d["resetReason"] = ESP.getResetReason();
         d["safeMode"] = safeMode;
@@ -423,39 +493,40 @@ void webInit() {
 
     // System reboot API
     route("/api/system/reboot", HTTP_POST, [](Request* req) {
-        JsonDocument p;
+        JsonBudget budget;
+        JsonDocument p(&budget);
 
         if (!body(req, p)) {
             return;
         }
 
-        relayShutdown();
-
-        result(req, 200, "Restarting");
+        if (!relayPrepareReboot()) return result(req, 500, "Restore state save failed; relay OFF, reboot cancelled");
+        if (relayAdmission.pending()) return result(req, 409, "Reboot cancelled by OFF");
 
         rebootPending = true;
+        result(req, 200, "Restarting");
         events.close();
         rebootAt = millis();
     });
 
     // Factory reset API
     route("/api/system/reset", HTTP_POST, [](Request* req) {
-        JsonDocument p;
+        JsonBudget budget;
+        JsonDocument p(&budget);
 
         if (!body(req, p)) {
             return;
         }
 
-        relayShutdown();
+        relaySet(false);
 
         if (!resetConfig()) {
             result(req, 500, "Reset failed");
             return;
         }
 
-        result(req, 200, "Resetting");
-
         rebootPending = true;
+        result(req, 200, "Resetting");
         events.close();
         rebootAt = millis();
     });
@@ -465,8 +536,10 @@ void webInit() {
 }
 
 void webUpdate() {
+    bodies.expire(millis());
+    relayTick();
     processNext();
-    relayUpdate();
+    if (!rebootPending && !relayAdmission.pending()) relayUpdate();
     publishEvents();
     if (rebootPending && millis() - rebootAt >= 750) ESP.restart();
 }
